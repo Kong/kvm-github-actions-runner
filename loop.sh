@@ -195,6 +195,31 @@ function do_cleanup() {
        set +x
 }
 
+function should_respawn() {
+	# Decide from a finished `terraform plan` whether this slot needs a new VM.
+	# $1 is the plan's exit code, $2 the stdout it produced.
+	local status=$1 plan=$2
+	[[ $status -eq 0 ]] && return 1
+	[[ ! -z $(echo "$plan" | grep "running" | grep "false") ]] && return 0
+	[[ ! -z $(echo "$plan" | grep "libvirt_domain.test" | grep "will be created") ]] && return 0
+	[[ ! -z $(echo "$plan" | grep "Error: error while retrieving remote ISO") ]] && return 0
+	# Every branch above reads the VM's state out of the plan, so a plan that
+	# never got far enough to report one leaves the slot parked: the libvirt
+	# provider crashing in ReadResource, or the timeout firing mid-refresh,
+	# both land here. Under -detailed-exitcode only 2 means the plan ran to
+	# the end and found a diff; 0 returned above, and anything else is a
+	# terraform error or the timeout's 124. The output cannot be used to tell
+	# them apart, because a failed plan still prints the "Refreshing state"
+	# line naming the resource. libvirt still knows the answer, and a domain
+	# that is not running cannot be holding a job, so rebuilding it loses no
+	# work.
+	[[ $status -eq 2 ]] && return 1
+	virsh -c qemu:///system domstate ${namevar}-runner 2>/dev/null | grep -q "^running" && return 1
+	echo "Plan reported no state for the VM and libvirt says it is not running"
+	send_metrics runners.anomaly "1" "c" "#runner_name:${namevar},#type:plan_unreadable_respawn"
+	return 0
+}
+
 if [[ "$1" == "stop" ]]; then
 	pushd $workdir
 	echo "Stopping the VM..."
@@ -282,14 +307,8 @@ while true; do
 		if [[ ! -z $(terraform state list) ]]; then
 			plan=$(timeout 10 terraform plan $tf_args -var token=$reg_token -detailed-exitcode)
 			# we only re-apply when instance exists/job finishes
-			# also ignore timeouts
 			# mark as respawn if 1) we change from stopped to running, or 2) first time
-			if [[ $? -ne 0 && (
-					! -z $(echo "$plan" | grep "running" | grep "false") ||
-					! -z $(echo "$plan" | grep "libvirt_domain.test" |grep "will be created") ||
-					! -z $(echo "$plan" | grep "Error: error while retrieving remote ISO")
-				) ]]; then
-
+			if should_respawn $? "$plan"; then
 				need_respawn=1
 			fi
                 else # not created

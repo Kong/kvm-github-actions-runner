@@ -781,3 +781,86 @@ def test_broker_pull_sends_a_string_for_one_pool_and_an_ordered_array_for_severa
     """, cwd=tmp_path, check=False)
     assert result.returncode == 0, result.stderr
     assert json.loads((tmp_path / "request.json").read_text()) == {"runs-on": body}
+
+
+def respawn(plan="", status=2, domstate="running", metrics=True):
+    """Run should_respawn() alone, with libvirt and the metrics sink stubbed."""
+    source = (ROOT / "loop.sh").read_text()
+    function = source.split("function should_respawn() {", 1)[1].split("\n}\n", 1)[0]
+    virsh = (f'printf "{domstate}\\n"' if domstate is not None
+             else 'echo "error: failed to get domain" >&2; return 1')
+    return bash(f"""
+        set +e
+        namevar=self-hosted-runner-arm64-5-worker-1
+        send_metrics() {{ printf 'METRIC %s\\n' "$4"; }}
+        virsh() {{ {virsh}; }}
+        function should_respawn() {{{function}
+        }}
+        if should_respawn {status} {json.dumps(plan)}; then echo RESPAWN; else echo KEEP; fi
+    """, check=False)
+
+
+# The three plan readings that decided a respawn before libvirt was consulted;
+# a change here means hosts stop rebuilding VMs on a path that works today.
+@pytest.mark.parametrize("plan,expected", [
+    ("  ~ running = true -> false", "RESPAWN"),
+    ("  # libvirt_domain.test will be created", "RESPAWN"),
+    ("Error: error while retrieving remote ISO: bytesCopied 0 != 389120", "RESPAWN"),
+    ("  # libvirt_domain.test will be updated in-place", "KEEP"),
+    # Pinned as-is, not endorsed: the reading is a line holding both "running"
+    # and "false", so it fires on the way back up too. Rebuilding a VM that was
+    # about to start costs one cycle, and tightening it belongs in its own
+    # change, with its own evidence.
+    ("  ~ running = false -> true", "RESPAWN"),
+])
+def test_existing_plan_readings_keep_deciding_the_respawn(plan, expected):
+    assert respawn(plan=plan).stdout.split()[-1] == expected
+
+
+def test_a_successful_plan_never_respawns_whatever_libvirt_says():
+    # Exit code 0 is "no changes": the VM matches the config and is running.
+    result = respawn(status=0, plan="", domstate="shut off")
+    assert result.stdout.strip() == "KEEP"
+
+
+@pytest.mark.parametrize("domstate,expected", [
+    ("shut off", "RESPAWN"),
+    ("crashed", "RESPAWN"),
+    ("paused", "RESPAWN"),
+    (None, "RESPAWN"),
+    ("running", "KEEP"),
+])
+def test_a_plan_that_read_no_state_asks_libvirt_instead_of_parking_the_slot(domstate, expected):
+    # The libvirt provider crashing in ReadResource, or the 10s timeout firing
+    # mid-refresh, produces a plan naming no resource at all. That used to leave
+    # a powered-off VM parked until some later plan happened to succeed.
+    result = respawn(plan="libvirt_domain.test: Refreshing state... [id=abc]",
+                     status=1, domstate=domstate)
+    assert result.stdout.split()[-1] == expected
+
+
+def test_the_unreadable_plan_respawn_is_announced_and_counted():
+    # Silent recovery would hide a host degrading, which is how this one hid.
+    result = respawn(plan="", status=1, domstate="shut off")
+    assert "libvirt says it is not running" in result.stdout
+    assert "#type:plan_unreadable_respawn" in result.stdout
+
+
+def test_a_completed_plan_keeps_todays_answer():
+    # Exit 2 is "ran to the end, found a diff": the plan reported nothing worth
+    # acting on, so the fallback stays out of it even though libvirt would say
+    # "shut off".
+    result = respawn(plan="  # libvirt_domain.test will be updated in-place",
+                     status=2, domstate="shut off")
+    assert result.stdout.strip() == "KEEP"
+
+
+@pytest.mark.parametrize("status", [1, 124])
+def test_a_failed_plan_is_not_mistaken_for_a_readable_one(status):
+    # The first version keyed off the output and never fired: a plan that dies
+    # in ReadResource still prints "libvirt_domain.test: Refreshing state...",
+    # so every failure looked like a plan that had read the domain. 1 is a
+    # terraform error, 124 is the timeout.
+    plan = "libvirt_domain.test: Refreshing state... [id=abc]"
+    assert respawn(plan=plan, status=status, domstate="shut off").stdout.split()[-1] == "RESPAWN"
+    assert respawn(plan=plan, status=status, domstate="running").stdout.split()[-1] == "KEEP"
