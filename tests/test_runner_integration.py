@@ -919,9 +919,35 @@ def test_every_pool_empty_is_a_failed_pull(tmp_path):
     assert "HTTP 204" in result.stdout
 
 
-def test_an_error_from_one_pool_does_not_fall_through_to_the_next(tmp_path):
-    # Falling through would turn a broker fault into silent main-pool-only
-    # service, with the release queue never drained and nothing to see.
-    result, asked = pull_with_stub(tmp_path, POOLS, [500, 200])
+@pytest.mark.parametrize("code", [500, 502, 503, 429])
+def test_a_transient_failure_on_a_preferred_pool_asks_the_next_one(tmp_path, code):
+    # Reverses the rule this file held before: aborting cost the slot the main
+    # pool as well, and never drained the release queue it meant to protect.
+    result, asked = pull_with_stub(tmp_path, POOLS, [code, 200])
+    assert result.returncode == 0, result.stderr
+    assert asked == POOLS
+    assert f"HTTP {code}, asking the next pool" in result.stdout
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, "000"])
+def test_a_preferred_pool_still_stops_the_walk_on_a_permanent_failure(tmp_path, code):
+    # A bad key or an unroutable URL fails identically on the next pool, so
+    # asking it only hides the real fault behind a successful-looking pull.
+    result, asked = pull_with_stub(tmp_path, POOLS, [code, 200])
     assert result.returncode != 0
     assert asked == POOLS[:1]
+
+
+@pytest.mark.parametrize("code", [502, 503, 429, 400])
+def test_the_last_pool_fails_the_pull_whatever_the_code(tmp_path, code):
+    # Nothing sits behind the main pool, so falling through there would report
+    # success with no payload at all.
+    result, asked = pull_with_stub(tmp_path, POOLS, [204, code])
+    assert result.returncode != 0
+    assert asked == POOLS
+
+
+def test_a_single_pool_host_treats_its_only_pool_as_the_last_one(tmp_path):
+    result, asked = pull_with_stub(tmp_path, POOLS[1:], [503])
+    assert result.returncode != 0
+    assert asked == POOLS[1:]

@@ -95,21 +95,29 @@ function broker_action() {
 }
 
 function broker_pull() {
-    local code pool
+    local code pool index
     # One request per pool, highest priority first. 204 means that queue was
     # empty and the pool issues no standby runner, so ask the next one; the
     # last pool is the main one, which answers 200 either way.
     code=
-    for pool in "${runs_on_pools[@]}"; do
+    for index in "${!runs_on_pools[@]}"; do
+        pool=${runs_on_pools[index]}
         code=$(jq -nc --arg runs_on "$pool" '{"runs-on": $runs_on}' |
             curl -sS --connect-timeout 5 --max-time 100 -H "apikey: $REG_TOKEN_LAMBDA_APIKEY" \
                 -H 'Content-Type: application/json' --data-binary @- -o "$payload_file" -w '%{http_code}' "$broker_url")
         if [[ $code == 200 ]]; then
             break
-        elif [[ $code != 204 ]]; then
-            echo "Broker pull ($pool): HTTP $code"
-            return 1
+        elif [[ $code == 204 ]]; then
+            continue
         fi
+        # A pool this host only prefers must not block the ones behind it, so a
+        # transient failure there moves on instead of parking the whole slot.
+        if (( index + 1 < ${#runs_on_pools[@]} )) && [[ $code == 429 || $code =~ ^5[0-9][0-9]$ ]]; then
+            echo "Broker pull ($pool): HTTP $code, asking the next pool"
+            continue
+        fi
+        echo "Broker pull ($pool): HTTP $code"
+        return 1
     done
     if [[ $code != 200 ]]; then
         echo "Broker pull: HTTP $code"
