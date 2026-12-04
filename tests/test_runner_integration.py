@@ -335,6 +335,79 @@ def test_ghasr97_provision_watchdog_preserves_listening_diagnostic(tmp_path, dia
     assert ("never_listening" in result.stdout) == shutdown
 
 
+def deregister_script(tmp_path, remove_token="removal-token", config_status=0):
+    rendered = render(tmp_path, payload())
+    body = rendered.split("function deregister_runner() {", 1)[1].split(
+        "\n# GHASR-97: Runner.Listener", 1)[0]
+    runner = tmp_path / "actions-runner"
+    runner.mkdir(exist_ok=True)
+    # The template silences both commands, so they have to record to a file.
+    (runner / "config.sh").write_text(
+        f'#!/bin/bash\nprintf "%s\\n" "$*" >> {tmp_path / "config-args"}\nexit {config_status}\n')
+    (runner / "config.sh").chmod(0o755)
+    script = ("function deregister_runner() {" + body)
+    script = script.replace("/home/ubuntu/actions-runner", str(runner))
+    script = script.replace("/tmp/deregister", str(tmp_path / "deregister"))
+    return f'''
+        send_metrics() {{ printf 'metric:%s\\n' "$*"; }}
+        send_logs() {{ printf 'log:%s\\n' "$*"; }}
+        pkill() {{ printf '%s\\n' "$*" >> {tmp_path / "pkill-args"}; return 0; }}
+        sleep() {{ :; }}
+        REMOVAL_TOKEN={remove_token}
+    ''' + script
+
+
+def config_args(tmp_path):
+    path = tmp_path / "config-args"
+    return path.read_text() if path.is_file() else ""
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is util-linux")
+def test_a_registered_runner_removes_itself_before_powering_off(tmp_path):
+    result = bash(deregister_script(tmp_path) + "\nderegister_runner\n")
+    # The listener has to let go of the registration before config.sh can drop it.
+    assert "Listener" in (tmp_path / "pkill-args").read_text()
+    assert config_args(tmp_path).strip() == "remove --token removal-token"
+    assert "metric:runners.deregistered" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is util-linux")
+def test_deregistration_runs_once_however_many_paths_reach_poweroff(tmp_path):
+    bash(deregister_script(tmp_path) + "\nderegister_runner\nderegister_runner\n")
+    assert config_args(tmp_path).count("remove") == 1
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is util-linux")
+def test_a_payload_without_a_removal_token_still_powers_off(tmp_path):
+    result = bash(deregister_script(tmp_path, remove_token="") + "\nderegister_runner\n")
+    assert config_args(tmp_path) == ""
+    assert "still registered" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is util-linux")
+def test_a_refused_removal_is_reported_without_claiming_success(tmp_path):
+    result = bash(deregister_script(tmp_path, config_status=1) + "\nderegister_runner\n")
+    assert "metric:runners.deregistered" not in result.stdout
+    assert "could not be removed" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock is util-linux")
+def test_a_poweroff_cannot_land_while_a_removal_is_still_in_flight(tmp_path):
+    # A watchdog kills the listener, so run.sh exits and the main path races it
+    # to poweroff. The lock is the only thing holding that poweroff back.
+    script = deregister_script(tmp_path)
+    script = script.replace("sleep() { :; }", "sleep() { command sleep 2; }")
+    result = bash(script + '''
+        deregister_runner &
+        command sleep 0.3
+        deregister_runner
+        printf 'poweroff\\n'
+        wait
+    ''')
+    assert result.stdout.index("Runner registration removed") < result.stdout.index("poweroff")
+    assert config_args(tmp_path).count("remove") == 1
+
+
 CLAIM = "Job request 42 for plan 7f3 job 9c1 received."
 
 

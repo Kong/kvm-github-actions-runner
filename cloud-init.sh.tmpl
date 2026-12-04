@@ -83,6 +83,7 @@ RUNNERGROUP=$(jq -r '.settings.runner_group // ""' "$payload_file")
 RUNNER_URL=$(jq -r '.payload.registration.url' "$payload_file")
 RUNNER_LABELS=$(jq -r '.payload.registration.labels | join(",")' "$payload_file")
 REGISTRATION_TOKEN=$(jq -r '.payload.registration.token' "$payload_file")
+REMOVAL_TOKEN=$(jq -r '.payload.registration.remove_token // ""' "$payload_file")
 DOCKER_USER=$(jq -r '.settings.docker_user // ""' "$payload_file")
 DOCKER_PASS=$(jq -r '.settings.docker_pass // ""' "$payload_file")
 RUNNER_VER=$(jq -r '.settings.runner_version' "$payload_file")
@@ -277,6 +278,33 @@ send_metrics runners.registered
 provision_duration_ms=$(awk '{print $1*1000}' /proc/uptime)
 send_metrics runner.provision_duration $provision_duration_ms "ms|@1"
 
+# A VM that powers off while still registered leaves GitHub holding a runner
+# that will never answer. Any job already dispatched to it stays queued until
+# GitHub gives up, which is why this runs before every poweroff below.
+# Killing the listener below makes run.sh exit, which sends the main script to
+# its own poweroff within a second. The lock is what stops that poweroff from
+# landing while the removal is still in flight; every caller must take it.
+function deregister_runner() {
+	(
+		flock 9
+		[[ -e /tmp/deregister.done ]] && exit 0
+		if [[ -z $REMOVAL_TOKEN ]]; then
+			send_logs runner_log 'No removal token in the payload, powering off still registered'
+			exit 0
+		fi
+		# config.sh cannot remove a runner the listener is still holding.
+		pkill -f '[R]unner\.Listener' >/dev/null 2>&1 || true
+		sleep 2
+		if (cd /home/ubuntu/actions-runner && timeout 60 ./config.sh remove --token "$REMOVAL_TOKEN") >/dev/null 2>&1; then
+			send_metrics runners.deregistered
+			send_logs runner_log 'Runner registration removed'
+		else
+			send_logs runner_log 'Runner registration could not be removed'
+		fi
+		: > /tmp/deregister.done
+	) 9>/tmp/deregister.lock
+}
+
 # GHASR-97: Runner.Listener can wedge after it has claimed a job — the process
 # stays alive on an established but dead broker connection, never times out and
 # never retries. GitHub drops the runner on heartbeat timeout, but the host sees
@@ -314,6 +342,7 @@ function runner_watchdog() {
 		if [[ $age -gt $stall_limit ]]; then
 			send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:listener_stalled"
 			send_logs runner_log "Listener stalled $age seconds after claiming a job, powering off for rebuild"
+			deregister_runner
 			sleep 2 # let the UDP metric leave before the interface goes down
 			sudo poweroff
 			return
@@ -331,6 +360,7 @@ function provision_watchdog() {
 	if ! grep -qs 'Listening for Jobs' /home/ubuntu/actions-runner/_diag/Runner_*.log; then
 		send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:never_listening"
 		send_logs runner_log "Runner never reached 'Listening for Jobs', powering off for rebuild"
+		deregister_runner
 		sleep 2
 		sudo poweroff
 	fi
@@ -384,6 +414,7 @@ function await_worker_or_recycle() {
 
 	send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:claim_without_worker"
 	send_logs runner_log "Job claimed but no worker started within $limit seconds, powering off for rebuild"
+	deregister_runner
 	sleep 2 # let the UDP metric leave before the interface goes down
 	sudo poweroff
 }
@@ -407,6 +438,7 @@ function idle_watchdog() {
 
 	send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:idle_timeout"
 	send_logs runner_log "No job started within $waited seconds of listening, powering off for reassignment"
+	deregister_runner
 	sleep 2 # let the UDP metric leave before the interface goes down
 	sudo poweroff
 }
@@ -431,6 +463,12 @@ IFS=$' \t\n'
 
 if [[ $status -eq 0 ]]; then send_metrics jobs.completed; fi
 send_logs runner_exit $status
+
+# An ephemeral runner that finished a job has already been dropped by GitHub.
+# Call this either way though: the lock is what makes a watchdog removal that is
+# still in flight finish before the poweroff below.
+if job_in_flight && [[ $status -eq 0 ]]; then : > /tmp/deregister.done; fi
+deregister_runner
 
 sudo poweroff
 
