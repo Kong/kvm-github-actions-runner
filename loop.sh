@@ -29,14 +29,12 @@ if [[ -n $REG_TOKEN_LAMBDA_URL && -n $REG_TOKEN_LAMBDA_APIKEY ]]; then
     broker_enabled=true
     broker_url=$REG_TOKEN_LAMBDA_URL
     broker_url=${broker_url%/}
-    # This script always asks for an ordered pool list, so it always talks to
-    # /pull/v2. /pull is left exactly as it is for the hosts still running the
-    # previous script: which endpoint a host uses follows from which script it
-    # has, and from nothing else.
+    # One pool per request, so this script talks to /pull. The priority order
+    # lives in the loop in broker_pull(), not in the broker.
     case $broker_url in
-        */pull/v2) ;;
-        */pull) broker_url=$broker_url/v2 ;;
-        *) broker_url=$broker_url/pull/v2 ;;
+        */pull/v2) broker_url=${broker_url%/v2} ;;
+        */pull) ;;
+        *) broker_url=$broker_url/pull ;;
     esac
     # Keep in sync with RUNNER_POOLS in the broker.
     pools='ubuntu-latest-kong|ubuntu-latest-arm64-kong|ubuntu-latest-kong-fastrak|ubuntu-latest-sdet|ubuntu-latest-kong-release|ubuntu-latest-arm64-kong-release'
@@ -52,9 +50,8 @@ if [[ -n $REG_TOKEN_LAMBDA_URL && -n $REG_TOKEN_LAMBDA_APIKEY ]]; then
             echoerr 'LABELS matches more than one pool; set RUNS_ON explicitly'; exit 1
         }
     fi
-    # An ordered list: the broker polls these queues in this order and the first
-    # message wins. It rejects more than four, so say so here rather than after
-    # a round trip.
+    # An ordered list: broker_pull() asks for these pools in this order and the
+    # first one holding a message wins.
     IFS=',' read -ra runs_on_pools <<< "$RUNS_ON"
     (( ${#runs_on_pools[@]} >= 1 && ${#runs_on_pools[@]} <= 4 )) || {
         echoerr 'Set RUNS_ON to 1-4 comma-separated supported labels'; exit 1
@@ -98,17 +95,22 @@ function broker_action() {
 }
 
 function broker_pull() {
-    local code
-    # Sent from the array the checks above ran on, not from a second split of
-    # RUNS_ON: a split that disagreed with the validating one would send the
-    # broker something no check here ever looked at. One pool is sent as the same
-    # plain string the previous script sent, so a single-pool host's request body
-    # is unchanged; several are sent as an ordered array.
-    code=$(jq -nc --args \
-        '{"runs-on": (if ($ARGS.positional | length) == 1 then $ARGS.positional[0] else $ARGS.positional end)}' \
-        "${runs_on_pools[@]}" |
-        curl -sS --connect-timeout 5 --max-time 100 -H "apikey: $REG_TOKEN_LAMBDA_APIKEY" \
-            -H 'Content-Type: application/json' --data-binary @- -o "$payload_file" -w '%{http_code}' "$broker_url")
+    local code pool
+    # One request per pool, highest priority first. 204 means that queue was
+    # empty and the pool issues no standby runner, so ask the next one; the
+    # last pool is the main one, which answers 200 either way.
+    code=
+    for pool in "${runs_on_pools[@]}"; do
+        code=$(jq -nc --arg runs_on "$pool" '{"runs-on": $runs_on}' |
+            curl -sS --connect-timeout 5 --max-time 100 -H "apikey: $REG_TOKEN_LAMBDA_APIKEY" \
+                -H 'Content-Type: application/json' --data-binary @- -o "$payload_file" -w '%{http_code}' "$broker_url")
+        if [[ $code == 200 ]]; then
+            break
+        elif [[ $code != 204 ]]; then
+            echo "Broker pull ($pool): HTTP $code"
+            return 1
+        fi
+    done
     if [[ $code != 200 ]]; then
         echo "Broker pull: HTTP $code"
         return 1
