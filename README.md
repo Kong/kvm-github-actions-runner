@@ -35,9 +35,10 @@ whose labels match two pools has to set `RUNS_ON`, since labels cannot say which
 pool comes first.
 
 The URL may be the Function URL base or end in `/pull` or `/pull/v2`; this script
-sends every request to `/pull/v2`, which is the endpoint that accepts the list.
-Hosts still running the previous script keep using `/pull`, which is unchanged,
-so the two can run side by side during a rollout.
+sends every request to `/pull`, one request per pool in `RUNS_ON` order, and the
+first pool holding a message wins. A host upgraded from the previous script
+still has `/pull/v2` in its env file, so that form is folded back down to
+`/pull` rather than left alone.
 
 Keep this file accessible only to root. Start the existing
 `self-hosted-kvm@worker-*` services as described below.

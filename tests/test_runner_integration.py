@@ -79,7 +79,7 @@ def test_large_payload_survives_tfvars_and_template_without_shell_evaluation(tmp
         payload_varfile='{tfvars}'
         RUNS_ON={runs_on}
         runs_on_pools=({runs_on})
-        broker_url=https://example.invalid/pull/v2
+        broker_url=https://example.invalid/pull
         REG_TOKEN_LAMBDA_APIKEY=test-key
         curl() {{
             request=$(cat)
@@ -639,10 +639,10 @@ elif tool == 'sleep':
     lines = [json.loads(line) for line in events.read_text().splitlines()]
     calls = [line for line in lines if line["tool"] == "curl"]
     actions = [line["action"] for line in calls]
-    # The whole script, not an extracted block: pulls and handoffs both go to the
-    # new path, derived from the Function URL base the host has configured today.
-    assert {line["url"] for line in calls} == {"https://example.invalid/pull/v2"}
-    # A single-pool host keeps sending the bare string it sent before.
+    # The whole script, not an extracted block: pulls and handoffs both go to
+    # /pull, derived from the Function URL base the host has configured today.
+    assert {line["url"] for line in calls} == {"https://example.invalid/pull"}
+    # Every request names exactly one pool.
     assert {line["runs-on"] for line in calls} == {"ubuntu-latest-kong"}
     assert actions[:5] == ["pull", "pull", "pull", "pull", "ack" if apply_success else "release"]
     assert "extend" not in actions
@@ -720,12 +720,12 @@ def test_two_matching_labels_are_refused_instead_of_silently_producing_two_lines
     "https://example.invalid/pull",
     "https://example.invalid/pull/v2",
 ])
-def test_every_configured_url_form_is_derived_to_pull_v2(url):
-    # No test covered this derivation while it still pointed at /pull, and it is
-    # the single line that decides whether a host talks to the new endpoint.
+def test_every_configured_url_form_is_derived_to_pull(url):
+    # A host upgraded from the /pull/v2 script keeps that URL in its env file,
+    # so the /pull/v2 form has to derive back down rather than be left alone.
     result = configure(url=url, runs_on="ubuntu-latest-kong")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split("|")[0] == "https://example.invalid/pull/v2"
+    assert result.stdout.split("|")[0] == "https://example.invalid/pull"
 
 
 @pytest.mark.parametrize("runs_on,pools", [
@@ -758,12 +758,11 @@ def test_runs_on_takes_an_ordered_list_and_refuses_anything_the_broker_would(run
 
 @pytest.mark.parametrize("runs_on,body", [
     ("ubuntu-latest-kong", "ubuntu-latest-kong"),
-    ("ubuntu-latest-kong-release,ubuntu-latest-kong",
-     ["ubuntu-latest-kong-release", "ubuntu-latest-kong"]),
+    ("ubuntu-latest-kong-release,ubuntu-latest-kong", "ubuntu-latest-kong-release"),
 ])
-def test_broker_pull_sends_a_string_for_one_pool_and_an_ordered_array_for_several(tmp_path, runs_on, body):
-    # The single-pool body has to stay byte-identical to what /pull received, so
-    # moving a host to the new path is a path change and nothing else.
+def test_broker_pull_sends_one_bare_pool_name_per_request(tmp_path, runs_on, body):
+    # The body is what /pull has always received, so a multi-pool host is
+    # several ordinary requests rather than a request in a new format.
     source = (ROOT / "loop.sh").read_text()
     function = source.split("function broker_pull() {", 1)[1].split("\n}\n", 1)[0]
     (tmp_path / "payload.json").write_text(json.dumps(payload()))
@@ -772,7 +771,7 @@ def test_broker_pull_sends_a_string_for_one_pool_and_an_ordered_array_for_severa
         payload_file='{tmp_path / "payload.json"}'
         payload_varfile='{tmp_path / "out.tfvars.json"}'
         IFS=',' read -ra runs_on_pools <<< '{runs_on}'
-        broker_url=https://example.invalid/pull/v2
+        broker_url=https://example.invalid/pull
         REG_TOKEN_LAMBDA_APIKEY=test-key
         curl() {{ cat > '{tmp_path / "request.json"}'; printf 200; }}
         function broker_pull() {{{function}
@@ -864,3 +863,65 @@ def test_a_failed_plan_is_not_mistaken_for_a_readable_one(status):
     plan = "libvirt_domain.test: Refreshing state... [id=abc]"
     assert respawn(plan=plan, status=status, domstate="shut off").stdout.split()[-1] == "RESPAWN"
     assert respawn(plan=plan, status=status, domstate="running").stdout.split()[-1] == "KEEP"
+
+
+def pull_with_stub(tmp_path, pools, codes):
+    """Drive broker_pull() against a curl that answers `codes` in order."""
+    function = (ROOT / "loop.sh").read_text().split("function broker_pull() {", 1)[1].split("\n}\n", 1)[0]
+    calls = tmp_path / "calls"
+    payload = tmp_path / "payload.json"
+    payload.write_text(json.dumps({
+        "runs-on": pools[-1], "repository": {"full_name": "o/r"}, "job": {"name": "j", "id": 1},
+        "registration": {"token": "t"}, "lease": {"receipt_handle": "r"},
+    }))
+    script = f"""
+        echoerr() {{ echo "$*" >&2; }}
+        payload_file='{payload}'
+        payload_varfile='{tmp_path / "vars.json"}'
+        runs_on_pools=({" ".join(pools)})
+        broker_url=https://example.invalid/pull
+        REG_TOKEN_LAMBDA_APIKEY=test-key
+        codes=({" ".join(str(c) for c in codes)})
+        curl() {{
+            printf '%s\\n' "$(cat | jq -r '.["runs-on"]')" >> '{calls}'
+            printf '%s' "${{codes[$(($(wc -l < '{calls}') - 1))]}}"
+        }}
+        function broker_pull() {{{function}
+        }}
+        broker_pull
+    """
+    result = bash(script, cwd=tmp_path, check=False)
+    asked = calls.read_text().split() if calls.exists() else []
+    return result, asked
+
+
+POOLS = ["ubuntu-latest-kong-release", "ubuntu-latest-kong"]
+
+
+def test_a_second_pool_is_asked_only_after_the_first_answers_204(tmp_path):
+    # The priority order lives here now, so an empty release queue must not end
+    # the cycle: 204 means "nothing here", not "nothing anywhere".
+    result, asked = pull_with_stub(tmp_path, POOLS, [204, 200])
+    assert result.returncode == 0, result.stderr
+    assert asked == POOLS
+
+
+def test_the_first_pool_winning_skips_the_rest(tmp_path):
+    result, asked = pull_with_stub(tmp_path, POOLS, [200, 200])
+    assert result.returncode == 0, result.stderr
+    assert asked == POOLS[:1]
+
+
+def test_every_pool_empty_is_a_failed_pull(tmp_path):
+    result, asked = pull_with_stub(tmp_path, POOLS, [204, 204])
+    assert result.returncode != 0
+    assert asked == POOLS
+    assert "HTTP 204" in result.stdout
+
+
+def test_an_error_from_one_pool_does_not_fall_through_to_the_next(tmp_path):
+    # Falling through would turn a broker fault into silent main-pool-only
+    # service, with the release queue never drained and nothing to see.
+    result, asked = pull_with_stub(tmp_path, POOLS, [500, 200])
+    assert result.returncode != 0
+    assert asked == POOLS[:1]
