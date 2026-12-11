@@ -196,6 +196,28 @@ if [[ ! -z "$DOCKER_USER" && ! -z "$DOCKER_PASS" ]]; then
 	echo "$DOCKER_PASS" | docker login --username $DOCKER_USER --password-stdin
 fi
 
+# GHASR-110: trust the internal CA that signs the Bazel remote cache
+# certificate for cache.kongbazel.click.
+#
+# That certificate used to come from Let's Encrypt, renewed on the cache host
+# with a static AWS key. The key was revoked and could not be reissued -- an
+# Organizations SCP denies iam:CreateUser -- so the certificate expired three
+# times, each outage silent for ~60 days because renewal is only attempted at
+# 30 days remaining.
+#
+# The cache is reachable only from these runners, so a publicly trusted
+# certificate buys nothing and costs a renewal pipeline that keeps rotting.
+# An internal CA removes the whole mechanism instead of hardening it: no ACME,
+# no Route53, no 90-day clock. The leaf is valid 5 years and the CA 10.
+#
+# Only the public certificate is here. The CA private key is held offline and
+# is never present on a runner or on the cache host.
+echo "Installing the Bazel cache internal CA"
+sudo tee /usr/local/share/ca-certificates/kong-bazel-cache-ca.crt > /dev/null <<'KONG_BAZEL_CACHE_CA'
+${CA_CERT}
+KONG_BAZEL_CACHE_CA
+sudo update-ca-certificates
+
 echo "Update source"
 #sudo sysctl net.ipv6.conf.all.disable_ipv6=1
 sudo sed -i 's/azure\.archive\.ubuntu\.com\/ubuntu/mirror\.hetzner\.com\/ubuntu\/packages/' /etc/apt/sources.list
