@@ -22,6 +22,10 @@ data "cloudinit_config" "main" {
     content = templatefile(
       "${path.module}/cloud-init.sh.tmpl",
       {
+        # Public certificate only -- the CA private key is held offline and
+        # never reaches a host, so rotating the CA is a one-file change here.
+        CA_CERT = file("${path.module}/kong-bazel-cache-ca.crt")
+
         CONFIG_B64 = base64encode(jsonencode({
           payload = jsondecode(var.runner_payload_b64 != "" ? base64decode(var.runner_payload_b64) : jsonencode({
             capacity_key = ""
