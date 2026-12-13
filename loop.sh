@@ -246,7 +246,7 @@ function should_respawn() {
 	# that is not running cannot be holding a job, so rebuilding it loses no
 	# work.
 	[[ $status -eq 2 ]] && return 1
-	virsh -c qemu:///system domstate ${namevar}-runner 2>/dev/null | grep -q "^running" && return 1
+	LC_ALL=C timeout -k 2 5 virsh -c qemu:///system domstate "${namevar}-runner" 2>/dev/null | grep -q "^running" && return 1
 	echo "Plan reported no state for the VM and libvirt says it is not running"
 	send_metrics runners.anomaly "1" "c" "#runner_name:${namevar},#type:plan_unreadable_respawn"
 	return 0
@@ -287,6 +287,41 @@ else
 	url=https://api.github.com/orgs/${OWNER}/actions/runners/registration-token
 fi
 
+# A running guest owns its slot, even if Terraform's state is missing. Recheck
+# after each check before pulling a lease or touching the guest's disk.
+function slot_available() {
+    local state plan active
+    if ! state=$(LC_ALL=C timeout -k 2 5 virsh -c qemu:///system domstate "$namevar-runner" 2>/dev/null); then
+        # A missing domain and a dead libvirt connection both fail domstate.
+        # A failed probe alone must never allow cleanup of a running guest.
+        if ! active=$(timeout -k 2 5 virsh -c qemu:///system list --name) ||
+                grep -Fxq -- "$namevar-runner" <<< "$active"; then
+            sleep 5
+            return 1
+        fi
+        state=
+    fi
+    case "$state" in
+        running)
+            sleep 5
+            return 1
+            ;;
+        "shut off"|crashed)
+            return 0
+            ;;
+    esac
+
+    # First boot, missing domain or inconclusive libvirt response. Keep the
+    # existing Terraform recovery path for these cases only.
+    [[ -n $(terraform state list) ]] || return 0
+    plan=$(timeout 10 terraform plan $tf_args -var token=x -detailed-exitcode)
+    local plan_status=$?
+    [[ $plan_status -eq 124 ]] && kill_stray_providers
+    should_respawn $plan_status "$plan" && return 0
+    sleep 5
+    return 1
+}
+
 # remove the -e flag, in case we hit a bug, we don't want to just kill the vm
 set +e
 
@@ -324,7 +359,6 @@ while true; do
 
 	echo "Reg token is obtained using $token_method"
 
-        need_respawn=0
 	while [[ $(date +%s) -lt $token_expire ]]; do
                 # check reload flag
                 if [[ -e $reload_file ]]; then
@@ -334,31 +368,7 @@ while true; do
                     exec $0
                 fi
 
-
-                # check terraform state
-		if [[ ! -z $(terraform state list) ]]; then
-			plan=$(timeout 10 terraform plan $tf_args -var token=$reg_token -detailed-exitcode)
-			plan_status=$?
-			[[ $plan_status -eq 124 ]] && kill_stray_providers
-			# we only re-apply when instance exists/job finishes
-			# mark as respawn if 1) we change from stopped to running, or 2) first time
-			if should_respawn $plan_status "$plan"; then
-				need_respawn=1
-			fi
-                else # not created
-                    need_respawn=1
-                fi
-
-                # Health checking now lives inside the VM, in cloud-init.sh.tmpl.
-                # The IRQ heuristic that used to sit here was x86_64-only and
-                # never fired once (GHASR-97, INC-849: 36h of journal on both
-                # kuma hosts contained zero anomaly metrics), because it could
-                # not distinguish a wedged VM from an idle one. The in-VM
-                # watchdog powers the VM off instead, which surfaces here as
-                # running=false and is rebuilt by the branch below — the same
-                # path a normally finished job takes.
-
-                if [[ $need_respawn -eq 1 ]]; then
+                if slot_available; then
 		    # check drain flag
 		    checkdrain
 
@@ -392,12 +402,8 @@ while true; do
                             continue
                         fi
                     fi
-                    need_respawn=0
-
                     sleep 5
                 fi
-
-                sleep 5
 	done
 
 	sleep 30
