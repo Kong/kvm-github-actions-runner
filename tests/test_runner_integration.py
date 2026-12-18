@@ -41,7 +41,8 @@ def bash(script, env=None, cwd=None, check=True):
 def render(tmp_path, value, runner_group=""):
     if not Path(TF).is_file():
         pytest.skip("Terraform is required to render the guest template")
-    values = {"CONFIG_B64": base64.b64encode(json.dumps({
+    values = {"CA_CERT": (ROOT / "kong-bazel-cache-ca.crt").read_text(),
+              "CONFIG_B64": base64.b64encode(json.dumps({
         "payload": value, "settings": {"runner_version": "2.337.0", "runner_group": runner_group,
                                      "runner_name": "test-host-worker-1"}
     }).encode()).decode()}
@@ -342,7 +343,9 @@ def idle_watchdog_script(tmp_path):
     rendered = render(tmp_path, payload())
     body = rendered.split("function claim_count() {", 1)[1].split(
         "\nexport ACTIONS_RUNNER_HOOK_JOB_STARTED", 1)[0]
-    return "function claim_count() {" + body
+    # CI runs on these runners, so the recycle must never touch the real host.
+    return ("function claim_count() {" + body).replace(
+        "/tmp/idle_recycle", str(tmp_path / "idle_recycle"))
 
 
 @pytest.mark.parametrize("state,shutdown", [
@@ -381,6 +384,8 @@ def test_ghasr107_idle_recycle_aborts_when_github_already_handed_over_a_job(tmp_
         send_logs() {{ printf '%s\\n' "$*"; }}
         sudo() {{ printf 'shutdown:%s\\n' "$*"; }}
         pgrep() {{ return {0 if state == "worker_running" else 1}; }}
+        pkill() {{ printf 'pkill:%s\\n' "$1"; }}
+        runner_is_up() {{ return 1; }}
         RUNNER_NAME=test-runner
     ''' + script + '''
         await_worker_or_recycle() { printf 'handoff\\n'; }
@@ -391,10 +396,83 @@ def test_ghasr107_idle_recycle_aborts_when_github_already_handed_over_a_job(tmp_
     assert ("shutdown:poweroff" in result.stdout) == shutdown
     assert ("idle_timeout_aborted" in result.stdout) == (not shutdown)
     assert ("handoff" in result.stdout) == (not shutdown)
+    # A runner with a job must never be signalled by the recycle.
+    assert ("pkill:" in result.stdout) == shutdown
 
     # The deadline is jittered so spares booted together do not expire in lockstep.
     deadline = int(result.stdout.split("waits:", 1)[1].split()[0])
     assert 300 <= deadline < 420
+
+
+@pytest.mark.parametrize("honours,signals", [
+    ("INT", ["-INT"]),
+    ("TERM", ["-INT", "-TERM"]),
+    ("nothing", ["-INT", "-TERM"]),
+])
+def test_ghasr111_idle_recycle_takes_the_runner_offline_before_powering_off(tmp_path, honours, signals):
+    diag = tmp_path / "diag"
+    diag.mkdir()
+    (diag / "Runner_test.log").write_text("Listening for Jobs\n")
+    script = idle_watchdog_script(tmp_path).replace(
+        "/home/ubuntu/actions-runner/_diag", str(diag))
+
+    result = bash(f'''
+        sent=""
+        sleep() {{ :; }}
+        send_metrics() {{ printf 'metric:%s\\n' "$*"; }}
+        send_logs() {{ printf 'log:%s\\n' "$*"; }}
+        sudo() {{ printf 'shutdown:%s\\n' "$*"; }}
+        pgrep() {{ return 1; }}
+        pkill() {{ sent="$sent $1"; printf 'pkill:%s\\n' "$1"; }}
+        runner_is_up() {{ [[ "$sent" != *-{honours}* ]]; }}
+        RUNNER_NAME=test-runner
+    ''' + script + "\nidle_watchdog\n")
+
+    out = result.stdout
+    assert [line[len("pkill:"):] for line in out.splitlines() if line.startswith("pkill:")] == signals
+    # Decide and announce first, then go offline, and only then power off.
+    assert out.index("#type:idle_timeout") < out.index("pkill:-INT") < out.index("shutdown:poweroff")
+    assert ("ignored SIGINT and SIGTERM" in out) == (honours == "nothing")
+    assert (tmp_path / "idle_recycle").exists()
+
+
+@pytest.mark.parametrize("marker,claimed,expected", [
+    (False, False, ["jobs.completed"]),
+    (True, False, []),
+    (True, True, ["idle_timeout_raced"]),
+])
+def test_ghasr111_an_idle_recycle_exit_is_not_counted_as_a_completed_job(tmp_path, marker, claimed, expected):
+    diag = tmp_path / "diag"
+    diag.mkdir()
+    (diag / "Runner_test.log").write_text("Listening for Jobs\n" + (f"{CLAIM}\n" if claimed else ""))
+    (tmp_path / "run.sh").write_text("#!/bin/bash\nexit 0\n")
+    (tmp_path / "run.sh").chmod(0o700)
+    if marker:
+        (tmp_path / "idle_recycle").touch()
+    rendered = render(tmp_path, payload())
+    functions = "function claim_count() {" + rendered.split("function claim_count() {", 1)[1].split(
+        "\nexport ACTIONS_RUNNER_HOOK_JOB_STARTED", 1)[0]
+    lifecycle = "export ACTIONS_RUNNER_HOOK_JOB_STARTED=" + rendered.split(
+        "export ACTIONS_RUNNER_HOOK_JOB_STARTED=", 1)[1]
+    script = (functions + lifecycle).replace(
+        "/tmp/idle_recycle", str(tmp_path / "idle_recycle")).replace(
+        "/tmp/job_start.ts", str(tmp_path / "started")).replace(
+        "/home/ubuntu/actions-runner/_diag", str(diag))
+
+    result = bash('''
+        send_metrics() { printf 'metric:%s\\n' "$1${4:+ $4}"; }
+        send_logs() { :; }
+        sudo() { printf 'shutdown:%s\\n' "$*"; }
+        pgrep() { return 1; }
+        pkill() { printf 'pkill:%s\\n' "$1"; }
+        RUNNER_NAME=test-runner
+    ''' + script, cwd=tmp_path)
+
+    metrics = [line[len("metric:"):] for line in result.stdout.splitlines() if line.startswith("metric:")]
+    assert ["jobs.completed" if m == "jobs.completed" else m.rsplit("#type:", 1)[-1]
+            for m in metrics if m == "jobs.completed" or "#type:" in m] == expected
+    assert "pkill:" not in result.stdout
+    assert "shutdown:poweroff" in result.stdout
 
 
 @pytest.mark.parametrize("worker_appears,shutdown", [(True, False), (False, True)])
@@ -474,8 +552,9 @@ def test_foreground_runner_exit_status_is_preserved(tmp_path, exit_status):
     (tmp_path / "run.sh").write_text(
         f"#!/bin/bash\nprintf '%s\\n' '2026-10-23 08:42:00Z: Running job: actual build (1, 2, 3)'\nexit {exit_status}\n")
     (tmp_path / "run.sh").chmod(0o700)
-    lifecycle = "export ACTIONS_RUNNER_HOOK_JOB_STARTED=" + rendered.split(
-        "export ACTIONS_RUNNER_HOOK_JOB_STARTED=", 1)[1]
+    lifecycle = ("export ACTIONS_RUNNER_HOOK_JOB_STARTED=" + rendered.split(
+        "export ACTIONS_RUNNER_HOOK_JOB_STARTED=", 1)[1]).replace(
+        "/tmp/idle_recycle", str(tmp_path / "idle_recycle"))
     result = bash('''
         send_metrics() { printf 'metric:%s\\n' "$*"; }
         send_logs() { printf 'log:%s %s\\n' "$1" "$2"; }
@@ -780,6 +859,58 @@ def test_broker_pull_sends_one_bare_pool_name_per_request(tmp_path, runs_on, bod
     """, cwd=tmp_path, check=False)
     assert result.returncode == 0, result.stderr
     assert json.loads((tmp_path / "request.json").read_text()) == {"runs-on": body}
+
+
+def loop_functions(*names):
+    source = (ROOT / "loop.sh").read_text()
+    return "\n".join("function %s() {" % n + source.split("function %s() {" % n, 1)[1].split("\n}\n", 1)[0] + "\n}"
+                     for n in names)
+
+
+@pytest.mark.parametrize("terraform,status,timed_out", [
+    ("trap '' TERM; sleep 30", 137, True),
+    ("sleep 30", 124, True),
+    ("exit 1", 1, False),
+    ("exit 0", 0, False),
+])
+def test_ghasr111_a_hung_apply_is_bounded_and_its_provider_reaped(tmp_path, terraform, status, timed_out):
+    if not (shutil.which("timeout")):
+        pytest.skip("GNU timeout is required")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "terraform").write_text("#!/bin/bash\n" + terraform + "\n")
+    (bin_dir / "terraform").chmod(0o700)
+    script = loop_functions("kill_stray_providers", "apply_vm").replace("timeout -k 30 300", "timeout -k 1 1")
+    started = time.monotonic()
+    result = bash(script + '''
+        send_metrics() { printf 'metric:%s\\n' "$*"; }
+        kill_stray_providers() { printf 'reaped\\n'; }
+        namevar=test-slot
+        apply_vm; printf 'status:%s\\n' $?
+    ''', env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert f"status:{status}" in result.stdout
+    assert ("#type:apply_timeout" in result.stdout) == timed_out
+    assert ("reaped" in result.stdout) == timed_out
+    # Bounded even when terraform ignores SIGTERM, as it does behind a hung provider.
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.skipif(not Path("/proc/self/cwd").exists(), reason="needs /proc/<pid>/cwd")
+def test_ghasr111_only_this_slots_provider_is_reaped(tmp_path):
+    provider = tmp_path / "terraform-provider-libvirt_v0.7.6"
+    shutil.copy(shutil.which("sleep"), provider)
+    ours, theirs = tmp_path / "worker-1", tmp_path / "worker-10"
+    ours.mkdir()
+    theirs.mkdir()
+    procs = {d: subprocess.Popen([str(provider), "60"], cwd=d) for d in (ours, theirs)}
+    try:
+        bash(loop_functions("kill_stray_providers") + f"\nworkdir={ours}\nkill_stray_providers\n")
+        assert procs[ours].wait(timeout=5) == -signal.SIGKILL
+        assert procs[theirs].poll() is None
+    finally:
+        for proc in procs.values():
+            proc.kill()
+            proc.wait()
 
 
 def respawn(plan="", status=2, domstate="running", metrics=True):
