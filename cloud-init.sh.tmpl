@@ -410,26 +410,46 @@ function await_worker_or_recycle() {
 	sudo poweroff
 }
 
+# GHASR-111: both signals make the listener cancel any job it holds and delete
+# its broker session, so GitHub stops dispatching here. Exit 0 is not relaunched.
+function take_runner_offline() {
+	local signal i
+	for signal in INT TERM; do
+		pkill -$signal -f '[R]unner\.Listener'
+		for ((i = 0; i < 45; i++)); do
+			runner_is_up || return 0
+			sleep 1
+		done
+	done
+	return 1
+}
+
 # GHASR-107: a warm spare stays dispatchable until the instant it powers off, so
 # confirm it is still idle over a window rather than once, and jitter the
 # deadline so spares booted together do not expire into one burst of work.
 function idle_watchdog() {
-	local waited=$((300 + RANDOM % 120))
+	local waited=$((300 + RANDOM % 120)) i
 	sleep $waited
 
-	for _ in 1 2 3; do
+	for i in 1 2 3; do
+		[[ $i -gt 1 ]] && sleep 5
 		if job_in_flight; then
 			send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:idle_timeout_aborted"
 			send_logs runner_log 'Job claimed while the idle timer fired, cancelling recycle'
 			await_worker_or_recycle
 			return
 		fi
-		sleep 5
 	done
 
 	send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:idle_timeout"
-	send_logs runner_log "No job started within $waited seconds of listening, powering off for reassignment"
-	sleep 2 # let the UDP metric leave before the interface goes down
+	send_logs runner_log "No job started within $waited seconds of listening, taking the runner offline for reassignment"
+	touch /tmp/idle_recycle
+	if take_runner_offline; then
+		sleep 60 # run.sh exiting powers the VM off; this is only the backstop
+	else
+		send_logs runner_log 'Runner.Listener ignored SIGINT and SIGTERM, powering off anyway'
+		sleep 2 # let the UDP log leave before the interface goes down
+	fi
 	sudo poweroff
 }
 
@@ -451,7 +471,14 @@ done
 status=$${PIPESTATUS[0]}
 IFS=$' \t\n'
 
-if [[ $status -eq 0 ]]; then send_metrics jobs.completed; fi
+if [[ -f /tmp/idle_recycle ]]; then
+	# GHASR-111: a job here was claimed just before the session went away
+	if job_in_flight; then
+		send_metrics runners.anomaly "1" "c" "#runner_name:$RUNNER_NAME,#type:idle_timeout_raced"
+	fi
+elif [[ $status -eq 0 ]]; then
+	send_metrics jobs.completed
+fi
 send_logs runner_exit $status
 
 sudo poweroff

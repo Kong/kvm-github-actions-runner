@@ -343,7 +343,9 @@ def idle_watchdog_script(tmp_path):
     rendered = render(tmp_path, payload())
     body = rendered.split("function claim_count() {", 1)[1].split(
         "\nexport ACTIONS_RUNNER_HOOK_JOB_STARTED", 1)[0]
-    return "function claim_count() {" + body
+    # CI runs on these runners, so the recycle must never touch the real host.
+    return ("function claim_count() {" + body).replace(
+        "/tmp/idle_recycle", str(tmp_path / "idle_recycle"))
 
 
 @pytest.mark.parametrize("state,shutdown", [
@@ -382,6 +384,8 @@ def test_ghasr107_idle_recycle_aborts_when_github_already_handed_over_a_job(tmp_
         send_logs() {{ printf '%s\\n' "$*"; }}
         sudo() {{ printf 'shutdown:%s\\n' "$*"; }}
         pgrep() {{ return {0 if state == "worker_running" else 1}; }}
+        pkill() {{ printf 'pkill:%s\\n' "$1"; }}
+        runner_is_up() {{ return 1; }}
         RUNNER_NAME=test-runner
     ''' + script + '''
         await_worker_or_recycle() { printf 'handoff\\n'; }
@@ -392,10 +396,83 @@ def test_ghasr107_idle_recycle_aborts_when_github_already_handed_over_a_job(tmp_
     assert ("shutdown:poweroff" in result.stdout) == shutdown
     assert ("idle_timeout_aborted" in result.stdout) == (not shutdown)
     assert ("handoff" in result.stdout) == (not shutdown)
+    # A runner with a job must never be signalled by the recycle.
+    assert ("pkill:" in result.stdout) == shutdown
 
     # The deadline is jittered so spares booted together do not expire in lockstep.
     deadline = int(result.stdout.split("waits:", 1)[1].split()[0])
     assert 300 <= deadline < 420
+
+
+@pytest.mark.parametrize("honours,signals", [
+    ("INT", ["-INT"]),
+    ("TERM", ["-INT", "-TERM"]),
+    ("nothing", ["-INT", "-TERM"]),
+])
+def test_ghasr111_idle_recycle_takes_the_runner_offline_before_powering_off(tmp_path, honours, signals):
+    diag = tmp_path / "diag"
+    diag.mkdir()
+    (diag / "Runner_test.log").write_text("Listening for Jobs\n")
+    script = idle_watchdog_script(tmp_path).replace(
+        "/home/ubuntu/actions-runner/_diag", str(diag))
+
+    result = bash(f'''
+        sent=""
+        sleep() {{ :; }}
+        send_metrics() {{ printf 'metric:%s\\n' "$*"; }}
+        send_logs() {{ printf 'log:%s\\n' "$*"; }}
+        sudo() {{ printf 'shutdown:%s\\n' "$*"; }}
+        pgrep() {{ return 1; }}
+        pkill() {{ sent="$sent $1"; printf 'pkill:%s\\n' "$1"; }}
+        runner_is_up() {{ [[ "$sent" != *-{honours}* ]]; }}
+        RUNNER_NAME=test-runner
+    ''' + script + "\nidle_watchdog\n")
+
+    out = result.stdout
+    assert [line[len("pkill:"):] for line in out.splitlines() if line.startswith("pkill:")] == signals
+    # Decide and announce first, then go offline, and only then power off.
+    assert out.index("#type:idle_timeout") < out.index("pkill:-INT") < out.index("shutdown:poweroff")
+    assert ("ignored SIGINT and SIGTERM" in out) == (honours == "nothing")
+    assert (tmp_path / "idle_recycle").exists()
+
+
+@pytest.mark.parametrize("marker,claimed,expected", [
+    (False, False, ["jobs.completed"]),
+    (True, False, []),
+    (True, True, ["idle_timeout_raced"]),
+])
+def test_ghasr111_an_idle_recycle_exit_is_not_counted_as_a_completed_job(tmp_path, marker, claimed, expected):
+    diag = tmp_path / "diag"
+    diag.mkdir()
+    (diag / "Runner_test.log").write_text("Listening for Jobs\n" + (f"{CLAIM}\n" if claimed else ""))
+    (tmp_path / "run.sh").write_text("#!/bin/bash\nexit 0\n")
+    (tmp_path / "run.sh").chmod(0o700)
+    if marker:
+        (tmp_path / "idle_recycle").touch()
+    rendered = render(tmp_path, payload())
+    functions = "function claim_count() {" + rendered.split("function claim_count() {", 1)[1].split(
+        "\nexport ACTIONS_RUNNER_HOOK_JOB_STARTED", 1)[0]
+    lifecycle = "export ACTIONS_RUNNER_HOOK_JOB_STARTED=" + rendered.split(
+        "export ACTIONS_RUNNER_HOOK_JOB_STARTED=", 1)[1]
+    script = (functions + lifecycle).replace(
+        "/tmp/idle_recycle", str(tmp_path / "idle_recycle")).replace(
+        "/tmp/job_start.ts", str(tmp_path / "started")).replace(
+        "/home/ubuntu/actions-runner/_diag", str(diag))
+
+    result = bash('''
+        send_metrics() { printf 'metric:%s\\n' "$1${4:+ $4}"; }
+        send_logs() { :; }
+        sudo() { printf 'shutdown:%s\\n' "$*"; }
+        pgrep() { return 1; }
+        pkill() { printf 'pkill:%s\\n' "$1"; }
+        RUNNER_NAME=test-runner
+    ''' + script, cwd=tmp_path)
+
+    metrics = [line[len("metric:"):] for line in result.stdout.splitlines() if line.startswith("metric:")]
+    assert ["jobs.completed" if m == "jobs.completed" else m.rsplit("#type:", 1)[-1]
+            for m in metrics if m == "jobs.completed" or "#type:" in m] == expected
+    assert "pkill:" not in result.stdout
+    assert "shutdown:poweroff" in result.stdout
 
 
 @pytest.mark.parametrize("worker_appears,shutdown", [(True, False), (False, True)])
@@ -475,8 +552,9 @@ def test_foreground_runner_exit_status_is_preserved(tmp_path, exit_status):
     (tmp_path / "run.sh").write_text(
         f"#!/bin/bash\nprintf '%s\\n' '2026-10-23 08:42:00Z: Running job: actual build (1, 2, 3)'\nexit {exit_status}\n")
     (tmp_path / "run.sh").chmod(0o700)
-    lifecycle = "export ACTIONS_RUNNER_HOOK_JOB_STARTED=" + rendered.split(
-        "export ACTIONS_RUNNER_HOOK_JOB_STARTED=", 1)[1]
+    lifecycle = ("export ACTIONS_RUNNER_HOOK_JOB_STARTED=" + rendered.split(
+        "export ACTIONS_RUNNER_HOOK_JOB_STARTED=", 1)[1]).replace(
+        "/tmp/idle_recycle", str(tmp_path / "idle_recycle"))
     result = bash('''
         send_metrics() { printf 'metric:%s\\n' "$*"; }
         send_logs() { printf 'log:%s %s\\n' "$1" "$2"; }
