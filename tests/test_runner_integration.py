@@ -41,7 +41,8 @@ def bash(script, env=None, cwd=None, check=True):
 def render(tmp_path, value, runner_group=""):
     if not Path(TF).is_file():
         pytest.skip("Terraform is required to render the guest template")
-    values = {"CONFIG_B64": base64.b64encode(json.dumps({
+    values = {"CA_CERT": (ROOT / "kong-bazel-cache-ca.crt").read_text(),
+              "CONFIG_B64": base64.b64encode(json.dumps({
         "payload": value, "settings": {"runner_version": "2.337.0", "runner_group": runner_group,
                                      "runner_name": "test-host-worker-1"}
     }).encode()).decode()}
