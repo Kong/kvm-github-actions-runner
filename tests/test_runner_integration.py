@@ -861,6 +861,58 @@ def test_broker_pull_sends_one_bare_pool_name_per_request(tmp_path, runs_on, bod
     assert json.loads((tmp_path / "request.json").read_text()) == {"runs-on": body}
 
 
+def loop_functions(*names):
+    source = (ROOT / "loop.sh").read_text()
+    return "\n".join("function %s() {" % n + source.split("function %s() {" % n, 1)[1].split("\n}\n", 1)[0] + "\n}"
+                     for n in names)
+
+
+@pytest.mark.parametrize("terraform,status,timed_out", [
+    ("trap '' TERM; sleep 30", 137, True),
+    ("sleep 30", 124, True),
+    ("exit 1", 1, False),
+    ("exit 0", 0, False),
+])
+def test_ghasr111_a_hung_apply_is_bounded_and_its_provider_reaped(tmp_path, terraform, status, timed_out):
+    if not (shutil.which("timeout")):
+        pytest.skip("GNU timeout is required")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "terraform").write_text("#!/bin/bash\n" + terraform + "\n")
+    (bin_dir / "terraform").chmod(0o700)
+    script = loop_functions("kill_stray_providers", "apply_vm").replace("timeout -k 30 300", "timeout -k 1 1")
+    started = time.monotonic()
+    result = bash(script + '''
+        send_metrics() { printf 'metric:%s\\n' "$*"; }
+        kill_stray_providers() { printf 'reaped\\n'; }
+        namevar=test-slot
+        apply_vm; printf 'status:%s\\n' $?
+    ''', env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert f"status:{status}" in result.stdout
+    assert ("#type:apply_timeout" in result.stdout) == timed_out
+    assert ("reaped" in result.stdout) == timed_out
+    # Bounded even when terraform ignores SIGTERM, as it does behind a hung provider.
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.skipif(not Path("/proc/self/cwd").exists(), reason="needs /proc/<pid>/cwd")
+def test_ghasr111_only_this_slots_provider_is_reaped(tmp_path):
+    provider = tmp_path / "terraform-provider-libvirt_v0.7.6"
+    shutil.copy(shutil.which("sleep"), provider)
+    ours, theirs = tmp_path / "worker-1", tmp_path / "worker-10"
+    ours.mkdir()
+    theirs.mkdir()
+    procs = {d: subprocess.Popen([str(provider), "60"], cwd=d) for d in (ours, theirs)}
+    try:
+        bash(loop_functions("kill_stray_providers") + f"\nworkdir={ours}\nkill_stray_providers\n")
+        assert procs[ours].wait(timeout=5) == -signal.SIGKILL
+        assert procs[theirs].poll() is None
+    finally:
+        for proc in procs.values():
+            proc.kill()
+            proc.wait()
+
+
 def respawn(plan="", status=2, domstate="running", metrics=True):
     """Run should_respawn() alone, with libvirt and the metrics sink stubbed."""
     source = (ROOT / "loop.sh").read_text()

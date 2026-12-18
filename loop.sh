@@ -189,8 +189,30 @@ if [[ ! -z $MEMORY ]]; then
 	tf_args="$tf_args -var memory=$MEMORY"
 fi
 
+function kill_stray_providers() {
+	# A provider deadlocked on its libvirt socket ignores terraform's shutdown
+	# and outlives it; only the one started from this slot's workdir is ours.
+	local pid
+	for pid in $(pgrep -f terraform-provider-libvirt); do
+		if [[ $(readlink /proc/$pid/cwd) == "$workdir" ]]; then kill -9 $pid; fi
+	done
+}
+
+function apply_vm() {
+	# GHASR-111: a healthy apply takes 1-70s; without a bound one hung provider
+	# parks the slot for good (40 slots fleet-wide, up to 24 days, 2026-12-18).
+	timeout -k 30 300 terraform apply -auto-approve $tf_args -var token=$reg_token
+	local status=$?
+	if [[ $status -eq 124 || $status -eq 137 ]]; then
+		send_metrics runners.anomaly "1" "c" "#runner_name:${namevar},#type:apply_timeout"
+		kill_stray_providers
+	fi
+	return $status
+}
+
 function do_cleanup() {
        set -x
+       kill_stray_providers
        if [[ $(arch) == "aarch64" ]]; then
            undefine_args="--nvram"
        fi
@@ -316,9 +338,11 @@ while true; do
                 # check terraform state
 		if [[ ! -z $(terraform state list) ]]; then
 			plan=$(timeout 10 terraform plan $tf_args -var token=$reg_token -detailed-exitcode)
+			plan_status=$?
+			[[ $plan_status -eq 124 ]] && kill_stray_providers
 			# we only re-apply when instance exists/job finishes
 			# mark as respawn if 1) we change from stopped to running, or 2) first time
-			if should_respawn $? "$plan"; then
+			if should_respawn $plan_status "$plan"; then
 				need_respawn=1
 			fi
                 else # not created
@@ -352,10 +376,10 @@ while true; do
                     fi
 
                     set -x
-                    terraform apply -auto-approve $tf_args -var token=$reg_token || (
+                    apply_vm || (
                         send_metrics runners.anomaly "1" "c" "#runner_name:${namevar},#type:vm_tfstate_broken";
                         do_cleanup;
-                        terraform apply -auto-approve $tf_args -var token=$reg_token
+                        apply_vm
                     )
                     apply_status=$?
                     set +x
