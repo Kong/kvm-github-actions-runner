@@ -115,7 +115,7 @@ def test_actual_terraform_multipart_and_nocloud_iso_round_trip(tmp_path, payload
         assert len(json.dumps(value).encode()) == payload_bytes
     # Render the real data-source configuration with its real provider; only
     # libvirt upload and VM startup are outside this local media round trip.
-    for name in ("variables.tf", "local.tf", "cloud-init.sh.tmpl", "cloud-init.yml"):
+    for name in ("variables.tf", "local.tf", "cloud-init.sh.tmpl", "cloud-init.yml", "kong-bazel-cache-ca.crt"):
         shutil.copyfile(ROOT / name, tmp_path / name)
     data_source = (ROOT / "cloud_init.tf").read_text().split('data "cloudinit_config"', 1)[1]
     (tmp_path / "cloud_init.tf").write_text('data "cloudinit_config"' + data_source)
@@ -631,7 +631,8 @@ def test_host_handoff_without_renewal_or_recovery_states(tmp_path, apply_success
     source.mkdir()
     loop = source / "loop.sh"
     loop.write_text((ROOT / "loop.sh").read_text().replace(
-        "/root/self-hosted-kvm.env", str(empty_env)).replace("/root/vms", str(state)))
+        "/root/self-hosted-kvm.env", str(empty_env)).replace("/root/vms", str(state)).replace(
+        "/dev/udp/$dd_host/8125", str(tmp_path / "statsd")))
     fake = '''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 tool = pathlib.Path(sys.argv[0]).name
@@ -923,6 +924,7 @@ def respawn(plan="", status=2, domstate="running", metrics=True):
         set +e
         namevar=self-hosted-runner-arm64-5-worker-1
         send_metrics() {{ printf 'METRIC %s\\n' "$4"; }}
+        timeout() {{ shift 3; "$@"; }}
         virsh() {{ {virsh}; }}
         function should_respawn() {{{function}
         }}
@@ -994,6 +996,43 @@ def test_a_failed_plan_is_not_mistaken_for_a_readable_one(status):
     plan = "libvirt_domain.test: Refreshing state... [id=abc]"
     assert respawn(plan=plan, status=status, domstate="shut off").stdout.split()[-1] == "RESPAWN"
     assert respawn(plan=plan, status=status, domstate="running").stdout.split()[-1] == "KEEP"
+
+
+def check_slot(tmp_path, domstate, active="return 0"):
+    body = (ROOT / "loop.sh").read_text().split("function slot_available() {", 1)[1].split("\n}\n", 1)[0]
+    return bash(f"""
+        namevar=test-slot
+        reload_file=reload
+        timeout() {{ shift 3; "$@"; }}
+        virsh() {{
+            case "$3" in
+                domstate) {domstate} ;;
+                list) {active} ;;
+            esac
+        }}
+        terraform() {{ echo "$1" >> terraform.calls; }}
+        sleep() {{ echo "sleep $1"; }}
+        function slot_available() {{{body}
+        }}
+        if slot_available; then echo AVAILABLE; else echo KEEP; fi
+    """, cwd=tmp_path)
+
+
+def test_running_slot_skips_terraform_until_shutdown(tmp_path):
+    assert check_slot(tmp_path, "echo running").stdout.splitlines() == ["sleep 5", "KEEP"]
+    assert check_slot(tmp_path, "echo 'shut off'").stdout.strip() == "AVAILABLE"
+    assert not (tmp_path / "terraform.calls").exists()
+
+
+@pytest.mark.parametrize("active,expected", [
+    ("return 1", "KEEP"),
+    ("echo test-slot-runner", "KEEP"),
+    ("echo another-runner", "AVAILABLE"),
+])
+def test_failed_domstate_does_not_treat_an_unreachable_host_as_an_empty_slot(tmp_path, active, expected):
+    result = check_slot(tmp_path, "return 1", active)
+    assert result.stdout.splitlines()[-1] == expected
+    assert (tmp_path / "terraform.calls").exists() == (expected == "AVAILABLE")
 
 
 def pull_with_stub(tmp_path, pools, codes):
